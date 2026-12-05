@@ -4,7 +4,6 @@ service/ is the import root: modules are app, api, repository, services and the 
 The model bundle is loaded once, when this module is imported. A defect is kept and reported on every request
 (HTTP 500 bundle_error) instead of stopping the process, so /health can say why the service is broken.
 """
-import os
 import sys
 
 from flask import Flask
@@ -28,13 +27,8 @@ def create_app(config: dict | None = None) -> Flask:
     else:
         bundle, bundle_error = BUNDLE, BUNDLE_ERROR
 
-    secret = os.environ.get("FLASK_SECRET_KEY")
-    if "RENDER" in os.environ and not secret:  # Render sets RENDER on every service; the UI's flash messages need it
-        raise RuntimeError("FLASK_SECRET_KEY is not set: define it in the Render environment variables")
-
     app = Flask(__name__)
-    if secret:
-        app.config["SECRET_KEY"] = secret
+    # No SECRET_KEY in v1: no view uses session or flash. Require it when login arrives.
     app.config.update(config)
     app.extensions["crew_bundle"] = bundle
     app.extensions["crew_bundle_error"] = bundle_error
