@@ -1,4 +1,4 @@
-"""Flask application factory for the CREW service (Render runs: gunicorn --chdir service "app:create_app()").
+"""Flask application factory for the CREW service (the Dockerfile runs: gunicorn --chdir service "app:create_app()").
 
 service/ is the import root: modules are app, api, repository, services and the crew scoring package.
 The model bundle is loaded once, when this module is imported. A defect is kept and reported on every request
