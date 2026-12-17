@@ -2,6 +2,11 @@ services:
   api:
     build: .
     restart: unless-stopped
+    healthcheck:  # python:slim has no curl
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
   caddy:
     image: caddy:2
     restart: unless-stopped

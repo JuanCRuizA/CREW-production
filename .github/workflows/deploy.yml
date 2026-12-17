@@ -1,13 +1,15 @@
-# CI/CD for CREW-production: every push to dev runs the tests on ARM (same architecture as the Oracle VM)
-# and, only if they pass, deploys to Oracle Cloud and checks that the live API answers.
-# Pull requests to main run only the tests: that is the check the main branch protection requires.
+# CI/CD for CREW-production.
+# - Pull requests to dev or main: run the tests, then build and probe the Docker image on ARM
+#   (same architecture as the Oracle VM). Nothing is deployed.
+# - Push to dev (a merged PR): the same checks, then deploy to Oracle Cloud and smoke test the live API.
+# The legacy .pkl parity test needs files that are not in git: it runs locally with `pytest -rs`.
 name: test-and-deploy
 
 on:
   push:
     branches: [dev]
   pull_request:
-    branches: [main]
+    branches: [dev, main]
   workflow_dispatch:
 
 concurrency:
@@ -17,6 +19,10 @@ concurrency:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash   # explicit bash runs with -eo pipefail: a failing curl in a pipe fails the step
+
 jobs:
   test:
     runs-on: ubuntu-24.04-arm
@@ -24,11 +30,34 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          python-version-file: web/.python-version
-      - name: Install the scoring dependencies (plus the exporter's, for the bundle mirror test)
-        run: pip install -r web/requirements.txt pytest==9.0.2 scikit-learn==1.8.0 pandas==2.3.3
+          python-version-file: .python-version
+      - name: Install the service dependencies plus the test extras (exporter stack for the mirror test, dotenv for the loader)
+        run: pip install -r service/requirements.txt pytest==9.0.2 scikit-learn==1.8.0 pandas==2.3.3 python-dotenv==1.2.1
       - name: Run the tests (the legacy .pkl parity test needs files that are not in git)
-        run: python -m pytest -q --ignore=pipelines/tests/test_bundle_parity.py
+        run: python -m pytest -rs --ignore=pipelines/tests/test_bundle_parity.py
+      - name: Build the Docker image on ARM
+        run: docker build -t crew-api:ci .
+      - name: Start the container and wait for /health
+        run: |
+          docker run -d --name crew-ci -p 8000:8000 crew-api:ci
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null http://localhost:8000/health; then echo "healthy after ${i} s"; exit 0; fi
+            sleep 1
+          done
+          docker logs crew-ci
+          exit 1
+      - name: Probe the container (smoke, heavy libraries, bundle hash, reference score)
+        run: |
+          curl -fsS http://localhost:8000/api/score | grep -q '"model_version": "crew-v1"'
+          docker exec crew-ci python -c "import importlib.util as u, sys; p = [m for m in ('sklearn', 'pandas', 'shap') if u.find_spec(m)]; sys.exit(f'heavy libraries in the image: {p}' if p else 0)"
+          expected=$(cd service && python -c "from crew.bundle import load_bundle; print(load_bundle().sha256)")
+          curl -fsS http://localhost:8000/api/score | grep -q "\"bundle_sha256\": \"${expected}\""
+          python deploy/make_sample.py > /tmp/sample.json
+          curl -fsS -X POST -H "Content-Type: application/json" --data @/tmp/sample.json http://localhost:8000/api/score \
+            | python -c "import json, sys; pd = json.load(sys.stdin)['pd_raw']; d = abs(pd - 0.3361572027206421); print(f'pd_raw {pd!r}, diff {d:.2e}'); sys.exit(0 if d <= 1e-6 else f'pd_raw drifted from the production reference by {d:.2e}')"
+      - name: Container logs (on failure)
+        if: failure()
+        run: docker logs crew-ci || true
 
   deploy:
     needs: test
@@ -45,8 +74,8 @@ jobs:
         run: |
           ssh ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} \
             "cd ~/CREW-production && git fetch origin dev && git reset --hard origin/dev && docker compose up -d --build"
-      - name: Smoke test the live API
+      - name: Smoke test the live API (only the Flask version answers /health with status ok; the old server answers every path with the model description)
         run: |
-          sleep 15
-          curl -fsS https://129-38-95-215.sslip.io/api/score | grep -q '"model_version": "crew-v1"'
-          echo "Live API answers with crew-v1"
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors https://129-38-95-215.sslip.io/health | grep -q '"status": "ok"'
+          curl -fsS --retry 5 --retry-delay 3 --retry-all-errors https://129-38-95-215.sslip.io/api/score | grep -q '"model_version": "crew-v1"'
+          echo "Live API answers /health and crew-v1"

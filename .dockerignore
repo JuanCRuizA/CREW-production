@@ -1,0 +1,5 @@
+# Allowlist: the build context holds only service/ (no data/, models/legacy/, .env or .git).
+*
+!service/
+**/__pycache__
+**/*.pyc
